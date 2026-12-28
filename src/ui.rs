@@ -16,13 +16,13 @@ use crate::agent::{self, Agent};
 use crate::animation::TranscribeAnimation;
 use crate::audio::{HISTORY, Source, to_meter};
 use crate::chapters::{self, Chapter};
-use crate::export::{self, Format, export_audio, export_tracks};
+use crate::export::{self, Format, export_audio};
 use crate::ipc::{self, SharedStatus, Status};
 use crate::meeting::{self, Manifest};
 use crate::player::Player;
 use crate::notes::Notes;
 use crate::transcribe::{self, Abort, CANCELLED, Event, LANGUAGES};
-use crate::{APP_ID, APP_NAME, settings};
+use crate::{APP_ID, APP_NAME, settings, storage};
 
 const MIC_COLOR: (f64, f64, f64) = (0.21, 0.52, 0.89);
 const SYSTEM_COLOR: (f64, f64, f64) = (0.90, 0.38, 0.0);
@@ -39,6 +39,7 @@ const DONE_NOTES_WIDTH: i32 = 520;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     Idle,
+    Starting,
     Recording,
     /// Writing the audio files.
     Stopping,
@@ -47,14 +48,74 @@ enum State {
 }
 
 impl State {
+    fn owns_sources(self) -> bool {
+        matches!(self, State::Starting | State::Recording)
+    }
+
     fn key(self) -> &'static str {
         match self {
             State::Idle => "idle",
+            State::Starting => "starting",
             State::Recording => "recording",
             State::Stopping => "stopping",
             State::Transcribing => "transcribing",
             State::Done => "done",
         }
+    }
+}
+
+/// GTK serializes window events. Claim the sources in that event, before
+/// yielding to the camera, and distinguish a later start even with the same ID.
+struct WindowState {
+    phase: Cell<State>,
+    session: RefCell<Option<Rc<str>>>,
+}
+
+impl WindowState {
+    fn new() -> Self {
+        Self {
+            phase: Cell::new(State::Idle),
+            session: RefCell::default(),
+        }
+    }
+
+    fn get(&self) -> State {
+        self.phase.get()
+    }
+
+    fn claim(
+        &self,
+        mut windows: impl Iterator<Item = State>,
+        requested: Option<&str>,
+    ) -> Option<Rc<str>> {
+        if !matches!(self.get(), State::Idle | State::Done) || windows.any(State::owns_sources) {
+            return None;
+        }
+        let id: Rc<str> = requested
+            .map(Rc::from)
+            .unwrap_or_else(|| Rc::from(glib::uuid_string_random().replace('-', "")));
+        *self.session.borrow_mut() = Some(id.clone());
+        self.phase.set(State::Starting);
+        Some(id)
+    }
+
+    fn accepts_stop(&self, requested: Option<&str>) -> bool {
+        self.get().owns_sources()
+            && (requested.is_none() || self.session.borrow().as_deref() == requested)
+    }
+
+    fn can_start_audio(&self, expected: &Rc<str>) -> bool {
+        self.get() == State::Starting
+            && self
+                .session
+                .borrow()
+                .as_ref()
+                .is_some_and(|id| Rc::ptr_eq(id, expected))
+    }
+
+    fn cancel(&self) {
+        self.session.take();
+        self.phase.set(State::Idle);
     }
 }
 
@@ -154,6 +215,7 @@ impl Hub {
         recorder.window.connect_destroy(move |_| {
             if let Some(hub) = weak.upgrade() {
                 hub.statuses
+                    .windows
                     .lock()
                     .unwrap()
                     .retain(|s| !Arc::ptr_eq(s, &status));
@@ -174,7 +236,7 @@ impl Hub {
     fn recording(&self) -> Option<Rc<Recorder>> {
         self.recorders()
             .into_iter()
-            .find(|r| matches!(r.state.get(), State::Recording | State::Stopping))
+            .find(|r| r.state.get().owns_sources())
     }
 
     /// Where the bar widget and the keybindings act: the window recording,
@@ -236,6 +298,16 @@ impl Hub {
             r.window.present();
             return;
         }
+        let (command, id, title) = match command {
+            "start-owned" => {
+                let Some((id, name)) = title.split_once(' ') else {
+                    return;
+                };
+                ("start", Some(id), name)
+            }
+            "stop-owned" => ("stop", Some(title), ""),
+            _ => (command, None, title),
+        };
         let r = match command {
             // Starting takes a window that is free, so a meeting being
             // transcribed stays on screen.
@@ -252,9 +324,9 @@ impl Hub {
                 if !title.is_empty() {
                     set_name(&r.title_row, title);
                 }
-                r.start();
+                r.start(id);
             }
-            "stop" => r.stop(),
+            "stop" if r.state.accepts_stop(id) => r.stop(),
             "compact" => r.set_compact(!r.compact.get()),
             "pause" => r.toggle_pause(),
             _ => {}
@@ -338,8 +410,7 @@ struct Recorder {
     /// The camera the toggle records, when there is one.
     webcam_camera: Option<(PathBuf, String)>,
     webcam: crate::webcam::Webcam,
-    /// Waiting for the camera's first frame before the audio starts or resumes.
-    starting: Cell<bool>,
+    resuming: Cell<bool>,
     /// The desktop's cookie for keeping the machine awake while the meeting
     /// is processed; 0 while it may idle.
     awake: Cell<u32>,
@@ -414,7 +485,7 @@ struct Recorder {
     /// resize reaches this window and not another one of the app.
     hypr_address: RefCell<Option<String>>,
 
-    state: Cell<State>,
+    state: WindowState,
     compact: Cell<bool>,
     full_size: Cell<(i32, i32)>,
     started_at: Cell<i64>,
@@ -455,7 +526,7 @@ impl Recorder {
             state: "idle",
             ..Default::default()
         }));
-        hub.statuses.lock().unwrap().push(shared.clone());
+        hub.statuses.windows.lock().unwrap().push(shared.clone());
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -940,7 +1011,7 @@ impl Recorder {
             webcam_row,
             webcam_camera,
             webcam: crate::webcam::Webcam::new(frames_tx),
-            starting: Cell::new(false),
+            resuming: Cell::new(false),
             awake: Cell::new(0),
             webcam_preview,
             animation,
@@ -993,7 +1064,7 @@ impl Recorder {
             shared,
             hub: Rc::downgrade(hub),
             hypr_address: RefCell::default(),
-            state: Cell::new(State::Idle),
+            state: WindowState::new(),
             compact: Cell::new(false),
             full_size: Cell::new(FULL_SIZE),
             started_at: Cell::new(0),
@@ -1159,8 +1230,8 @@ impl Recorder {
         self.button.connect_clicked(move |_| {
             let Some(r) = weak.upgrade() else { return };
             match r.state.get() {
-                State::Idle | State::Done => r.start(),
-                State::Recording => r.stop(),
+                State::Idle | State::Done => r.start(None),
+                State::Starting | State::Recording => r.stop(),
                 _ => {}
             }
         });
@@ -1389,14 +1460,17 @@ impl Recorder {
             if let Some(r) = weak.upgrade() {
                 if r.state.get() == State::Recording
                     && let Some(staging) = r.staging.borrow().as_ref()
-                {
-                    write_recording_note(
+                    && let Some(id) = r.state.session.borrow().as_deref()
+                    && let Err(e) = write_recording_note(
                         staging,
+                        id,
                         row.text().trim(),
                         r.started_at.get(),
                         r.selected_format(),
                         r.selected_language(),
-                    );
+                    )
+                {
+                    r.toast(&format!("Could not update the recovery note: {e}"));
                 }
                 r.shared.lock().unwrap().title = row.text().to_string();
             }
@@ -1487,7 +1561,7 @@ impl Recorder {
                     .run_transcription(tracks, this.selected_language())
                     .await;
                 this.hold_animation(&result).await;
-                this.finished(true, result);
+                this.finished(None, result);
             });
         });
 
@@ -1497,6 +1571,10 @@ impl Recorder {
                 return glib::Propagation::Proceed;
             };
             match r.state.get() {
+                State::Starting => {
+                    r.stop();
+                    glib::Propagation::Proceed
+                }
                 State::Recording => {
                     r.confirm_close_recording();
                     glib::Propagation::Stop
@@ -1814,7 +1892,7 @@ impl Recorder {
         if state != State::Done {
             self.dismiss_find();
         }
-        self.state.set(state);
+        self.state.phase.set(state);
         self.keep_awake(keeps_awake(state));
         let mut shared = self.shared.lock().unwrap();
         shared.state = if state == State::Recording && self.paused.get() {
@@ -1822,6 +1900,10 @@ impl Recorder {
         } else {
             state.key()
         };
+        shared.recording_id = self.state.session.borrow().as_deref().map(str::to_owned);
+        if state == State::Starting {
+            shared.error = None;
+        }
         shared.title = self.title_row.text().to_string();
         shared.started_at = self.started_at.get();
         shared.paused_secs = self.paused_secs.get();
@@ -1875,7 +1957,7 @@ impl Recorder {
             .set_sensitive(!matches!(state, State::Stopping | State::Transcribing));
         self.button.set_sensitive(matches!(
             state,
-            State::Idle | State::Recording | State::Done
+            State::Idle | State::Starting | State::Recording | State::Done
         ));
         self.show_page();
         self.button.remove_css_class("suggested-action");
@@ -1884,8 +1966,12 @@ impl Recorder {
         self.import_button.set_visible(state == State::Idle);
         self.pause_button
             .set_label(if self.paused.get() { "Resume" } else { "Pause" });
-        if recording {
-            self.button.set_label("Stop recording");
+        if state.owns_sources() {
+            self.button.set_label(if recording {
+                "Stop recording"
+            } else {
+                "Cancel start"
+            });
             self.button.add_css_class("destructive-action");
         } else {
             self.button.set_label(match state {
@@ -1908,6 +1994,7 @@ impl Recorder {
         }));
 
         let text = match state {
+            State::Starting => "Starting the camera…".to_owned(),
             State::Idle => "Ready. Press Start recording when the meeting begins.".to_owned(),
             State::Recording if self.paused.get() => {
                 "Paused. Nothing is recorded until you resume.".to_owned()
@@ -1992,6 +2079,14 @@ impl Recorder {
             self.compact_timer.set_label(&clock);
             self.dot.set_opacity(opacity);
             self.compact_dot.set_opacity(opacity);
+            if let Some(error) =
+                crate::audio::errors(self.mic.recording_error(), self.system.recording_error())
+            {
+                self.status_label.set_label(&format!(
+                    "Recording incomplete. {error}. Stop to recover the saved audio."
+                ));
+                self.compact_timer.set_label("Write error");
+            }
         }
     }
 
@@ -2040,7 +2135,7 @@ impl Recorder {
     }
 
     fn toggle_pause(self: &Rc<Self>) {
-        if self.state.get() != State::Recording || self.starting.get() {
+        if self.state.get() != State::Recording || self.resuming.get() {
             return;
         }
         if !self.paused.get() {
@@ -2054,11 +2149,19 @@ impl Recorder {
         }
         // Resuming: with the camera on, the audio waits for its first frame again.
         self.webcam.resume();
-        self.starting.set(true);
+        self.resuming.set(true);
+        let session = self.state.session.borrow().clone();
         let this = self.clone();
         glib::spawn_future_local(async move {
             this.webcam.first_frame(Duration::from_secs(3)).await;
-            this.starting.set(false);
+            if !session
+                .as_ref()
+                .zip(this.state.session.borrow().as_ref())
+                .is_some_and(|(a, b)| Rc::ptr_eq(a, b))
+            {
+                return;
+            }
+            this.resuming.set(false);
             // Stopped while the camera came back: nothing to resume.
             if this.state.get() != State::Recording || !this.paused.get() {
                 return;
@@ -2093,7 +2196,7 @@ impl Recorder {
     fn confirm_import(self: &Rc<Self>, path: PathBuf) {
         if matches!(
             self.state.get(),
-            State::Recording | State::Stopping | State::Transcribing
+            State::Starting | State::Recording | State::Stopping | State::Transcribing
         ) {
             self.toast("Finish the current recording first");
             return;
@@ -2160,18 +2263,26 @@ impl Recorder {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or_else(ipc::now, |d| d.as_secs() as i64);
-        let mut out = output_dir(started_at, &title);
-        let mut n = 2;
-        while out.exists() {
-            out = output_dir(started_at, &format!("{title} {n}"));
-            n += 1;
+        if !matches!(self.state.get(), State::Idle | State::Done) {
+            self.toast("Finish the current recording first");
+            return;
         }
+        let out = match storage::reserve(&output_dir(started_at, &title)) {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.toast(&format!("Could not create the meeting folder: {e}"));
+                return;
+            }
+        };
 
         self.player.unload();
+        self.state.session.take();
+        self.shared.lock().unwrap().error = None;
         set_name(&self.title_row, &title);
         self.started_at.set(started_at);
         *self.result_dir.borrow_mut() = Some(out.clone());
         *self.manifest.borrow_mut() = Some(Manifest {
+            recording_id: None,
             title: title.clone(),
             started_at,
             duration_secs: 0,
@@ -2212,7 +2323,7 @@ impl Recorder {
                 Err(message) => Err(message),
             };
             this.hold_animation(&result).await;
-            this.finished(result.is_ok(), result);
+            this.finished(None, result);
         });
     }
 
@@ -2237,7 +2348,7 @@ impl Recorder {
         let dialog = adw::AlertDialog::new(
             Some("Unfinished recording found"),
             Some(&format!(
-                "A recording from {when} ({length}) was not stopped properly, probably because the app quit. Save it as a meeting?"
+                "A recording from {when} ({length}) was interrupted or did not finish saving. Retry in a new meeting folder?"
             )),
         );
         dialog.add_response("discard", "Discard");
@@ -2303,11 +2414,14 @@ impl Recorder {
 
     /// Picks an unfinished recording up where it stopped and finishes it like Stop does.
     fn recover(self: &Rc<Self>, staging: PathBuf, note: Option<RecordingNote>) {
-        if self.state.get() != State::Idle {
+        if self.state.get() != State::Idle
+            || self.hub.upgrade().and_then(|hub| hub.recording()).is_some()
+        {
             self.toast("Finish the current recording first");
             return;
         }
         let note = note.unwrap_or_else(|| RecordingNote {
+            recording_id: None,
             title: "Recovered recording".to_owned(),
             started_at: ipc::now() - raw_duration(&staging),
             format: settings::load_format(),
@@ -2323,14 +2437,13 @@ impl Recorder {
         {
             self.language_row.set_selected(i as u32);
         }
+        *self.state.session.borrow_mut() = note.recording_id.map(Rc::from);
         self.started_at.set(note.started_at);
         self.paused.set(false);
         self.paused_secs.set(0);
         *self.staging.borrow_mut() = Some(staging);
         *self.result_dir.borrow_mut() = None;
-        // Straight into what Stop does from here.
-        self.set_state(State::Recording);
-        self.stop();
+        self.save_recording(crate::webcam::Plan::default(), None, None);
     }
 
     /// Says so when the speech model is not on disk yet, with a button to get it.
@@ -2396,6 +2509,8 @@ impl Recorder {
 
     /// Back to the recording page, ready for the next meeting.
     fn ready(&self) {
+        self.state.session.take();
+        self.shared.lock().unwrap().error = None;
         self.player.unload();
         *self.result_dir.borrow_mut() = None;
         *self.manifest.borrow_mut() = None;
@@ -2413,17 +2528,19 @@ impl Recorder {
         self.update_model_banner();
     }
 
-    fn start(self: &Rc<Self>) {
-        // One recording at a time: the audio sources are shared by all windows.
-        if let Some(other) = self.hub.upgrade().and_then(|hub| hub.recording())
-            && !Rc::ptr_eq(&other, self)
-        {
+    fn start(self: &Rc<Self>, requested: Option<&str>) {
+        let Some(hub) = self.hub.upgrade() else {
+            return;
+        };
+        let Some(id) = self
+            .state
+            .claim(hub.recorders().iter().map(|r| r.state.get()), requested)
+        else {
             self.toast("Another window is recording");
             return;
-        }
-        if self.starting.get() {
-            return;
-        }
+        };
+        self.resuming.set(false);
+        self.set_state(State::Starting);
         // A name typed before starting is kept; otherwise one from the time.
         if self.title_row.text().trim().is_empty() {
             let title = glib::DateTime::now_local()
@@ -2435,35 +2552,78 @@ impl Recorder {
         self.paused.set(false);
         self.paused_secs.set(0);
         self.pause_began.set(0);
-        let staging = glib::user_cache_dir()
+        self.staging.take();
+        let base = glib::user_cache_dir()
             .join(APP_NAME)
-            .join(ipc::now().to_string());
-        if let Err(e) = std::fs::create_dir_all(&staging) {
-            self.status_label
-                .set_label(&format!("Could not start recording: {e}"));
-            return;
-        }
+            .join(format!("{}-{id}", ipc::now()));
+        let staging = match storage::reserve(&base) {
+            Ok(staging) => staging,
+            Err(e) => {
+                self.cancel_start();
+                self.status_label
+                    .set_label(&format!("Could not start recording: {e}"));
+                return;
+            }
+        };
+        *self.staging.borrow_mut() = Some(staging.clone());
         let camera = self.selected_webcam().map(|(device, _)| device);
         self.webcam.begin(&staging, camera.as_deref());
         if camera.is_none() {
-            self.start_audio(staging);
+            self.start_audio(staging, &id);
             return;
         }
-        // The audio waits for the camera's first frame, so the two start together.
-        self.starting.set(true);
-        self.button.set_sensitive(false);
-        self.status_label.set_label("Starting the camera…");
         let this = self.clone();
         glib::spawn_future_local(async move {
-            this.webcam.first_frame(Duration::from_secs(3)).await;
-            this.starting.set(false);
-            this.button.set_sensitive(true);
-            this.start_audio(staging);
+            if this.owns_start(&id) {
+                this.webcam.first_frame(Duration::from_secs(3)).await;
+                this.start_audio(staging, &id);
+            }
         });
     }
 
-    fn start_audio(self: &Rc<Self>, staging: PathBuf) {
+    fn owns_start(self: &Rc<Self>, id: &Rc<str>) -> bool {
+        self.state.can_start_audio(id)
+            && self
+                .hub
+                .upgrade()
+                .and_then(|hub| hub.recording())
+                .is_some_and(|owner| Rc::ptr_eq(&owner, self))
+    }
+
+    fn acknowledge_stop(&self) {
+        if let Some(hub) = self.hub.upgrade()
+            && let Some(id) = self.state.session.borrow().as_deref()
+        {
+            *hub.statuses.last_stopped_id.lock().unwrap() = Some(id.to_owned());
+        }
+    }
+
+    fn cancel_start(&self) {
+        self.webcam.cancel();
+        self.acknowledge_stop();
+        self.state.cancel();
+        self.set_state(State::Idle);
+        self.webcam.preview(None);
+    }
+
+    fn start_audio(self: &Rc<Self>, staging: PathBuf, id: &Rc<str>) {
+        if !self.owns_start(id) {
+            return;
+        }
         let started_at = ipc::now();
+        if let Err(e) = write_recording_note(
+            &staging,
+            id,
+            &self.title(),
+            started_at,
+            self.selected_format(),
+            self.selected_language(),
+        ) {
+            self.cancel_start();
+            self.status_label
+                .set_label(&format!("Could not save the recovery note: {e}"));
+            return;
+        }
         if let Err(e) = self
             .mic
             .start_recording(&staging.join("mic.raw"))
@@ -2471,19 +2631,12 @@ impl Recorder {
         {
             self.mic.stop_recording();
             self.system.stop_recording();
-            let _ = self.webcam.end();
+            self.cancel_start();
             self.status_label
                 .set_label(&format!("Could not start recording: {e}"));
             return;
         }
         self.webcam.audio_started();
-        write_recording_note(
-            &staging,
-            &self.title(),
-            started_at,
-            self.selected_format(),
-            self.selected_language(),
-        );
         *self.staging.borrow_mut() = Some(staging);
         *self.result_dir.borrow_mut() = None;
         self.player.unload();
@@ -2494,6 +2647,16 @@ impl Recorder {
     }
 
     fn stop(self: &Rc<Self>) {
+        if self.state.get() == State::Starting {
+            self.cancel_start();
+            // Explicit cancellation before audio began discards the camera preroll.
+            if let Some(staging) = self.staging.take()
+                && let Err(e) = std::fs::remove_dir_all(&staging)
+            {
+                self.toast(&format!("Could not remove cancelled start: {e}"));
+            }
+            return;
+        }
         if self.state.get() != State::Recording {
             return;
         }
@@ -2504,10 +2667,20 @@ impl Recorder {
         }
         self.freeze_meters(false);
         self.animation_since.set(Some(std::time::Instant::now()));
-        self.mic.stop_recording();
-        self.system.stop_recording();
+        let capture_error =
+            crate::audio::errors(self.mic.stop_recording(), self.system.stop_recording());
+        self.shared.lock().unwrap().error = capture_error.clone();
         let webcam = self.webcam.end();
-        let Some(staging) = self.staging.borrow().clone() else {
+        self.save_recording(webcam, capture_error, self.notes.text());
+    }
+
+    fn save_recording(
+        self: &Rc<Self>,
+        webcam: crate::webcam::Plan,
+        capture_error: Option<String>,
+        script: Option<String>,
+    ) {
+        let Some(staging) = self.staging.take() else {
             return;
         };
         self.set_compact(false);
@@ -2520,28 +2693,14 @@ impl Recorder {
         let format = self.selected_format();
         let language = self.selected_language();
         let out = output_dir(self.started_at.get(), &self.title());
-        // The notes read from, as they stood when the recording stopped.
-        let script = self.notes.text();
+        // A recovery uses the staged notes, never another window's open file.
         if !self.showing_meeting_notes.get() {
             *self.live_notes.borrow_mut() = self.notes.path();
         }
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let (audio_out, audio_staging) = (out.clone(), staging.clone());
-            let saved = gio::spawn_blocking(move || {
-                let _ = std::fs::create_dir_all(&audio_out);
-                let (mic, system) = (
-                    audio_staging.join("mic.raw"),
-                    audio_staging.join("system.raw"),
-                );
-                let audio = export_audio(&mic, &system, &audio_out, format);
-                let tracks = export_tracks(&mic, &system, &audio_out);
-                crate::webcam::export(&audio_staging, &audio_out, webcam);
-                (audio, tracks)
-            })
-            .await
-            .unwrap_or((false, false));
             let manifest = Manifest {
+                recording_id: this.state.session.borrow().as_deref().map(str::to_owned),
                 title: this.title(),
                 started_at: this.started_at.get(),
                 duration_secs: raw_duration(&staging),
@@ -2558,22 +2717,42 @@ impl Recorder {
                 chapters: Vec::new(),
                 chapters_by: None,
             };
-            let _ = meeting::write(&out, &manifest);
-            if let Some(script) = script {
-                let _ = std::fs::write(out.join(crate::notes::NOTES_FILE), script);
-            }
+            let source = staging.clone();
+            let metadata = manifest.clone();
+            let saved = gio::spawn_blocking(move || {
+                export::save(&source, &out, &metadata, webcam, script, capture_error)
+            })
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("export stopped unexpectedly")));
+            // All camera writers have been waited for, including on export failure.
+            this.acknowledge_stop();
+            let (out, mut problems) = match saved {
+                Ok(saved) => saved,
+                Err(e) => {
+                    let error =
+                        export::finish(&staging, vec![format!("Could not save the meeting: {e}")]);
+                    this.animation.set_running(false);
+                    this.finished(error, Ok(()));
+                    return;
+                }
+            };
             *this.manifest.borrow_mut() = Some(manifest);
             *this.result_dir.borrow_mut() = Some(out);
-
+            if !problems.is_empty() {
+                this.shared.lock().unwrap().error = Some(problems.join(". "));
+                this.toast(&problems.join(". "));
+            }
             let result = this
                 .run_transcription(Tracks::Raw(staging.clone()), language)
                 .await;
-            // The kept tracks are enough to transcribe again; the raw files can go.
-            if saved == (true, true) {
-                let _ = std::fs::remove_dir_all(&staging);
+            if let Err(message) = &result
+                && message != CANCELLED
+            {
+                problems.push("Transcript incomplete".into());
             }
+            let error = export::finish(&staging, problems);
             this.hold_animation(&result).await;
-            this.finished(saved.0, result);
+            this.finished(error, result);
         });
     }
 
@@ -2734,9 +2913,10 @@ impl Recorder {
             // Chapters of a previous transcript would point at lines that are gone.
             manifest.chapters.clear();
             manifest.chapters_by = None;
-            let _ = meeting::write(&out, manifest);
+            meeting::write(&out, manifest)
+                .map_err(|e| format!("could not write the manifest: {e}"))?;
         }
-        std::fs::write(out.join("transcript.md"), markdown)
+        storage::write(out.join("transcript.md"), markdown)
             .map_err(|e| format!("could not write the transcript: {e}"))
     }
 
@@ -2757,7 +2937,8 @@ impl Recorder {
         self.animation.set_running(false);
     }
 
-    fn finished(self: &Rc<Self>, audio_ok: bool, transcript: Result<(), String>) {
+    fn finished(self: &Rc<Self>, export_error: Option<String>, transcript: Result<(), String>) {
+        self.shared.lock().unwrap().error = export_error.clone();
         set_name(&self.done_title_row, &self.title_row.text());
         self.set_state(State::Done);
         if let Some(dir) = self.result_dir.borrow().clone() {
@@ -2766,13 +2947,16 @@ impl Recorder {
         // Follow a name that was edited while the transcription ran.
         self.apply_title();
 
-        let problem = match (&transcript, audio_ok) {
-            (Err(message), _) if message == CANCELLED => {
-                Some("Transcription cancelled.".to_owned())
+        let problem = match (export_error, transcript) {
+            (error, Ok(())) => error,
+            (error, Err(message)) => {
+                let reason = if message == CANCELLED {
+                    "Transcription cancelled.".to_owned()
+                } else {
+                    format!("Transcription failed: {message}.")
+                };
+                Some(error.map_or_else(|| reason.clone(), |error| format!("{error} {reason}")))
             }
-            (Err(message), _) => Some(format!("Transcription failed: {message}.")),
-            (Ok(()), false) => Some("Could not save the audio.".to_owned()),
-            _ => None,
         };
         let text = self
             .result_dir
@@ -2838,7 +3022,7 @@ impl Recorder {
     fn open_meeting(self: &Rc<Self>, path: &std::path::Path) {
         if matches!(
             self.state.get(),
-            State::Recording | State::Stopping | State::Transcribing
+            State::Starting | State::Recording | State::Stopping | State::Transcribing
         ) {
             // This window is busy with its own meeting: open it in another.
             if let (Some(hub), Some(app)) = (self.hub.upgrade(), self.window.application()) {
@@ -2877,6 +3061,8 @@ impl Recorder {
         self.loading.set(false);
 
         self.started_at.set(manifest.started_at);
+        self.state.session.take();
+        self.shared.lock().unwrap().error = None;
         set_name(&self.title_row, &manifest.title);
         set_name(&self.done_title_row, &manifest.title);
         *self.manifest.borrow_mut() = Some(manifest);
@@ -2901,7 +3087,7 @@ impl Recorder {
         self.done_heading.set_label(if ok {
             "Transcript ready"
         } else {
-            "Meeting saved"
+            "Check meeting files"
         });
         self.done_icon.set_icon_name(Some(if ok {
             "object-select-symbolic"
@@ -3148,7 +3334,7 @@ impl Recorder {
         }
         let transcript = dir.join("transcript.md");
         if let Ok(text) = std::fs::read_to_string(&transcript) {
-            let _ = std::fs::write(&transcript, chapters::apply_to_markdown(&text, list));
+            let _ = storage::write(&transcript, chapters::apply_to_markdown(&text, list));
         }
         let text = std::fs::read_to_string(&transcript).ok();
         self.show_transcript(text.as_deref(), None);
@@ -3384,7 +3570,7 @@ impl Recorder {
             tidy.push(line);
         }
         let after = tidy.join("\n") + "\n";
-        if std::fs::write(&path, &after).is_err() {
+        if storage::write(&path, &after).is_err() {
             self.toast("Could not save the transcript");
             return None;
         }
@@ -3443,7 +3629,7 @@ impl Recorder {
         toast.connect_button_clicked(move |_| {
             let Some(r) = weak.upgrade() else { return };
             if let Some(dir) = r.result_dir.borrow().clone()
-                && std::fs::write(dir.join("transcript.md"), &before).is_ok()
+                && storage::write(dir.join("transcript.md"), &before).is_ok()
             {
                 r.redraw_transcript(&before);
             }
@@ -3775,7 +3961,7 @@ impl Recorder {
         }
         let transcript = dir.join("transcript.md");
         if let Ok(text) = std::fs::read_to_string(&transcript) {
-            let _ = std::fs::write(&transcript, meeting::relabel_all(&text, &renames));
+            let _ = storage::write(&transcript, meeting::relabel_all(&text, &renames));
         }
         let you_changed = manifest.imported.is_none() && names.first() != manifest.speakers.first();
         if let Some(m) = self.manifest.borrow_mut().as_mut() {
@@ -3839,7 +4025,7 @@ impl Recorder {
             && let Some(rest) = text.strip_prefix("# ")
         {
             let body = rest.split_once('\n').map(|(_, body)| body).unwrap_or("");
-            let _ = std::fs::write(&transcript, format!("# {title}\n{body}"));
+            let _ = storage::write(&transcript, format!("# {title}\n{body}"));
         }
         self.toast("Saved");
     }
@@ -3904,7 +4090,7 @@ impl Recorder {
 }
 
 /// Whether `folder` is `expected`, or `expected` with a number after it.
-fn folder_is_for(folder: &std::path::Path, expected: &std::path::Path) -> bool {
+pub(crate) fn folder_is_for(folder: &std::path::Path, expected: &std::path::Path) -> bool {
     let (Some(name), Some(want)) = (
         folder.file_name().and_then(|n| n.to_str()),
         expected.file_name().and_then(|n| n.to_str()),
@@ -4174,12 +4360,12 @@ fn import_audio(
     out: &std::path::Path,
     staging: &std::path::Path,
 ) -> Result<i64, String> {
-    std::fs::create_dir_all(out.join(export::TRACKS_DIR)).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(staging).map_err(|e| e.to_string())?;
+    storage::private_dir(&out.join(export::TRACKS_DIR)).map_err(|e| e.to_string())?;
+    let staging = &storage::reserve(staging).map_err(|e| e.to_string())?;
     let raw = staging.join("mic.raw");
     let silence = staging.join("system.raw");
     let decoded = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-nostdin", "-i"])
+        .args(["-v", "error", "-n", "-nostdin", "-i"])
         .arg(source)
         .args(["-vn", "-f", "s16le", "-ar", "48000", "-ac", "2"])
         .arg(&raw)
@@ -4191,11 +4377,11 @@ fn import_audio(
         let _ = std::fs::remove_dir_all(staging);
         return Err("this file has no audio ffmpeg can read".into());
     }
-    let _ = std::fs::write(&silence, []);
+    let _ = storage::write(&silence, []);
     let listened = export_audio(&raw, &silence, out, Format::Mono);
     let kept = std::process::Command::new("ffmpeg")
         .args([
-            "-v", "error", "-y", "-nostdin", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i",
+            "-v", "error", "-n", "-nostdin", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i",
         ])
         .arg(&raw)
         .args(["-ac", "1", "-c:a", "libopus", "-b:a", "48k"])
@@ -4214,6 +4400,7 @@ fn import_audio(
 /// be finished after a crash.
 #[derive(Clone)]
 struct RecordingNote {
+    recording_id: Option<String>,
     title: String,
     started_at: i64,
     format: Format,
@@ -4222,27 +4409,34 @@ struct RecordingNote {
 
 fn write_recording_note(
     staging: &std::path::Path,
+    recording_id: &str,
     title: &str,
     started_at: i64,
     format: Format,
     language: &str,
-) {
+) -> std::io::Result<()> {
     let note = serde_json::json!({
+        "recording_id": recording_id,
         "title": title,
         "started_at": started_at,
         "format": format.key(),
         "language": language,
     });
-    let _ = std::fs::write(staging.join("recording.json"), note.to_string());
+    storage::write(staging.join("recording.json"), note.to_string())
 }
 
 fn read_recording_note(staging: &std::path::Path) -> Option<RecordingNote> {
     let text = std::fs::read_to_string(staging.join("recording.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     Some(RecordingNote {
+        recording_id: value["recording_id"]
+            .as_str()
+            .filter(|id| ipc::valid_id(id))
+            .map(str::to_owned),
         title: value["title"]
             .as_str()
-            .filter(|t| !t.is_empty())?
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Recovered recording")
             .to_owned(),
         started_at: value["started_at"].as_i64()?,
         format: Format::from_key(value["format"].as_str().unwrap_or("mono")),
@@ -4258,10 +4452,16 @@ fn unfinished_recordings() -> Vec<PathBuf> {
     };
     let mut found: Vec<PathBuf> = entries
         .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|e| e.path())
         // Either track counts: a machine without a microphone still records
         // the computer audio.
-        .filter(|dir| raw_duration(dir) > 0)
+        .filter(|dir| {
+            ["mic.raw", "system.raw"]
+                .iter()
+                .any(|name| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() > 0))
+                || crate::webcam::segment_count(dir).unwrap_or(0) > 0
+        })
         .collect();
     found.sort();
     found
@@ -4473,7 +4673,65 @@ fn meter_block(name: &str, meter: &gtk::DrawingArea) -> gtk::Box {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, keeps_awake, pick_window};
+    use super::{State, WindowState, keeps_awake, pick_window};
+
+    #[test]
+    fn delayed_camera_start_excludes_a_second_window_and_rejects_stale_stop() {
+        let a = WindowState::new();
+        let b = WindowState::new();
+        let windows = || [a.get(), b.get()].into_iter();
+        let token = a.claim(windows(), Some("first")).unwrap();
+        assert!(a.can_start_audio(&token));
+        assert!(b.claim(windows(), None).is_none());
+        assert!(!a.accepts_stop(Some("old")));
+        assert!(a.accepts_stop(Some("first")));
+        a.cancel();
+        assert!(b.claim(windows(), None).is_some());
+        b.phase.set(State::Recording);
+        assert!(!b.accepts_stop(Some("first")));
+        assert!(!a.can_start_audio(&token));
+    }
+
+    #[test]
+    fn stop_close_or_restart_invalidates_the_delayed_camera_callback() {
+        let window = WindowState::new();
+        let start = || window.claim(std::iter::empty(), Some("first")).unwrap();
+        let delayed = start();
+        assert!(window.accepts_stop(None));
+        window.cancel();
+        assert!(!window.can_start_audio(&delayed));
+        let restart = start();
+        assert!(!window.can_start_audio(&delayed));
+        assert!(window.can_start_audio(&restart));
+        // The close handler cancels before letting GTK destroy the window.
+        window.cancel();
+        assert!(!window.can_start_audio(&restart));
+    }
+
+    #[test]
+    fn recovery_note_retains_the_recording_id_and_reads_older_notes() {
+        let stage = tempfile::tempdir().unwrap();
+        let id = "a".repeat(32);
+        super::write_recording_note(stage.path(), &id, "Test", 100, super::Format::Mono, "en")
+            .unwrap();
+        assert_eq!(
+            super::read_recording_note(stage.path())
+                .unwrap()
+                .recording_id,
+            Some(id)
+        );
+        super::storage::write(
+            stage.path().join("recording.json"),
+            r#"{"title":"Test","started_at":100}"#,
+        )
+        .unwrap();
+        assert!(
+            super::read_recording_note(stage.path())
+                .unwrap()
+                .recording_id
+                .is_none()
+        );
+    }
 
     #[test]
     fn the_machine_stays_awake_only_while_the_meeting_is_processed() {

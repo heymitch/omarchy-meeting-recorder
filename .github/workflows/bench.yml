@@ -61,6 +61,11 @@ jobs:
       - name: Unit tests
         run: cargo test --release
 
+      - name: Watcher tests
+        run: |
+          python3 scripts/meeting-recorder-watch --self-test
+          python3 -m unittest discover -s tests -v
+
       - name: Bench
         run: |
           set -o pipefail

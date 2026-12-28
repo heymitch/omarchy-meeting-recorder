@@ -889,6 +889,7 @@ dependencies = [
  "realfft",
  "ring",
  "serde_json",
+ "tempfile",
  "ureq",
  "whisper-rs",
 ]

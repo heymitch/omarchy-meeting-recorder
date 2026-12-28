@@ -330,6 +330,7 @@ name = "not an action"
         let dir = std::env::temp_dir().join(format!("mr-action-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = Manifest {
+            recording_id: None,
             title: "Weekly".into(),
             started_at: 0,
             duration_secs: 60,

@@ -156,6 +156,12 @@ Inside, the audio in the format you picked, the transcript, a `.meeting-recorder
 
 Both tracks are always recorded separately, and each is levelled to the same speech loudness when it is saved, so a quiet microphone and a loud call end up equally easy to hear. The format can be switched until the moment you press stop.
 
+### Privacy and recovery
+
+The recorder creates private meeting and staging folders (0700) and files (0600). It also restricts its existing Meetings and recorder cache roots to 0700 when reserving a folder. It does not recursively change older files. Repeated names in the same minute get numbered folders.
+
+If capture or export fails, the recorder reports the problem and keeps the original tracks, camera parts and available notes under `$XDG_CACHE_HOME/omarchy-meeting-recorder` (normally `~/.cache/omarchy-meeting-recorder`). Reopen the recorder and choose **Save** to retry in a fresh folder. Keep the originals if a segment is damaged or its timing is missing. Recovery cannot recreate audio that never reached disk.
+
 ## How it works
 
 - **Recording.** The mic (`@DEFAULT_SOURCE@`) and the monitor of the default output (`@DEFAULT_MONITOR@`) are captured with `parec`. Because it follows the default output, switching to a headset during a call keeps working. When the audio stops coming in for a moment, say while a Bluetooth headset switches to its headset mode, that track gets silence for the time, so the two tracks stay in step. `ffmpeg` encodes the audio to Opus when you stop.
@@ -274,6 +280,12 @@ omarchy plugin enable jankeesvw.meeting-recorder --section right
 ```
 
 This also recovers a failed first-start “Add to Bar” attempt in version 1.0.2, which leaves the widget linked but does not offer again on restart.
+
+## Call watcher
+
+The optional [meeting-recorder-watch](scripts/meeting-recorder-watch) helper watches Zoom, Meet and Slack windows on Hyprland. It needs Python 3, hyprctl, pactl, pw-dump and Omarchy notifications. Use the helper and recorder from the same revision. The build does not install or start the helper.
+
+The watcher chooses a fresh 32-digit hexadecimal recording ID, sends `start-owned <id> <title>` and only sends `stop-owned <id>` for that recording. A successful send only queues a command. `status` reads one complete snapshot. The watcher confirms the same ID has stopped from `recording_id` or `last_stopped_id`, keeps ownership across unknown or disconnected reads and warns while a stop is unconfirmed. The `error` field reports capture or export problems.
 
 ## Command line
 

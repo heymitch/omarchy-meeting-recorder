@@ -14,6 +14,7 @@ rm -rf dist
 mkdir -p "$dir/data" "$dir/plugin" "$dir/examples/actions"
 install -m755 "target/release/$name" "$dir/$name"
 strip "$dir/$name"
+install -Dm755 scripts/meeting-recorder-watch "$dir/scripts/meeting-recorder-watch"
 cp README.md LICENSE "$dir/"
 sed "s/@ARCH@/$arch/" packaging/INSTALL.md > "$dir/INSTALL.md"
 cp "data/$name.desktop" "data/$name.xml" "$dir/data/"

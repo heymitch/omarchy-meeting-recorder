@@ -18,6 +18,7 @@ pub const DEFAULT_REMOTE: &str = "Remote";
 
 #[derive(Clone, Debug)]
 pub struct Manifest {
+    pub recording_id: Option<String>,
     pub title: String,
     pub started_at: i64,
     pub duration_secs: i64,
@@ -48,6 +49,7 @@ impl Manifest {
     fn to_json(&self) -> Value {
         json!({
             "app": crate::APP_NAME,
+            "recording_id": self.recording_id,
             "version": 1,
             "title": self.title,
             "started_at": self.started_at,
@@ -68,6 +70,7 @@ impl Manifest {
 
     fn from_json(value: &Value) -> Option<Manifest> {
         Some(Manifest {
+            recording_id: value["recording_id"].as_str().map(str::to_owned),
             title: value["title"].as_str()?.to_owned(),
             started_at: value["started_at"].as_i64()?,
             duration_secs: value["duration_secs"].as_i64().unwrap_or(0),
@@ -229,13 +232,14 @@ pub fn find(dir: &Path) -> Option<PathBuf> {
 /// Writes the manifest into `dir`, replacing one with another name (after a rename).
 pub fn write(dir: &Path, manifest: &Manifest) -> std::io::Result<PathBuf> {
     let target = path_for(dir, &manifest.title);
-    if let Some(old) = find(dir)
+    let text = serde_json::to_string_pretty(&manifest.to_json())? + "\n";
+    let old = find(dir);
+    crate::storage::write(&target, text)?;
+    if let Some(old) = old
         && old != target
     {
-        let _ = std::fs::remove_file(old);
+        std::fs::remove_file(old)?;
     }
-    let text = serde_json::to_string_pretty(&manifest.to_json()).unwrap_or_default() + "\n";
-    std::fs::write(&target, text)?;
     Ok(target)
 }
 
@@ -278,6 +282,7 @@ fn from_folder(dir: &Path) -> Option<Manifest> {
         Format::Mono
     };
     Some(Manifest {
+        recording_id: None,
         title: title.to_owned(),
         started_at: started.to_unix(),
         duration_secs: 0,

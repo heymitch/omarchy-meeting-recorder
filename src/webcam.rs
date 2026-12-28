@@ -119,7 +119,9 @@ struct Part {
 }
 
 /// What `export` makes `webcam.mp4` from, handed over when a recording stops.
+#[derive(Default)]
 pub struct Plan {
+    failed: bool,
     closing: Vec<Child>,
     parts: Vec<(PathBuf, f64, f64)>,
     total: f64,
@@ -128,6 +130,7 @@ pub struct Plan {
 pub struct Webcam {
     /// The camera while its toggle is on during a recording.
     device: RefCell<Option<PathBuf>>,
+    failed: Cell<bool>,
     staging: RefCell<Option<PathBuf>>,
     running: RefCell<Option<Child>>,
     /// Parts told to stop that may still be writing their last frames.
@@ -148,6 +151,7 @@ impl Webcam {
     pub fn new(frames: async_channel::Sender<Vec<u8>>) -> Self {
         Webcam {
             device: RefCell::default(),
+            failed: Cell::new(false),
             staging: RefCell::default(),
             running: RefCell::default(),
             ending: RefCell::default(),
@@ -198,6 +202,7 @@ impl Webcam {
     pub fn begin(&self, staging: &Path, device: Option<&Path>) {
         *self.staging.borrow_mut() = Some(staging.to_owned());
         self.parts.borrow_mut().clear();
+        self.failed.set(false);
         self.recorded.set(0.0);
         self.stretch_began.set(None);
         *self.device.borrow_mut() = device.map(Path::to_owned);
@@ -234,7 +239,10 @@ impl Webcam {
                 *self.running.borrow_mut() = Some(child);
                 self.parts.borrow_mut().push(Part { file, start: None, end: None });
             }
-            Err(err) => eprintln!("{APP_NAME}: could not start the webcam: {err}"),
+            Err(err) => {
+                self.failed.set(true);
+                eprintln!("{APP_NAME}: could not start the webcam: {err}");
+            }
         }
     }
 
@@ -244,8 +252,11 @@ impl Webcam {
         let Some(heard) = self.first_frame.borrow_mut().take() else {
             return;
         };
+        let part = self.parts.borrow().last().map(|p| p.file.clone());
         let _ = gtk::glib::future_with_timeout(limit, heard.recv()).await;
-        self.mark_start();
+        if self.parts.borrow().last().map(|p| &p.file) == part.as_ref() {
+            self.mark_start();
+        }
     }
 
     /// The running part begins here on the audio's clock, if the audio runs.
@@ -314,6 +325,15 @@ impl Webcam {
         }
     }
 
+    /// A cancelled start must not keep recording until the frame timeout.
+    pub fn cancel(&self) {
+        let plan = self.end();
+        for mut child in plan.closing {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     /// Ends the recording, and hands over what `export` needs.
     pub fn end(&self) -> Plan {
         self.end_part();
@@ -324,10 +344,17 @@ impl Webcam {
             .parts
             .take()
             .into_iter()
-            .filter_map(|part| Some((part.file, part.start?, part.end?)))
-            .filter(|(_, start, end)| end > start)
+            .map(|part| {
+                (
+                    part.file,
+                    part.start.unwrap_or_default(),
+                    part.end.unwrap_or_default(),
+                )
+            })
             .collect();
+        self.staging.take();
         Plan {
+            failed: self.failed.replace(false),
             closing: self.ending.take(),
             parts,
             total,
@@ -401,32 +428,90 @@ fn padded_filter(parts: &[(PathBuf, f64, f64)], total: f64) -> String {
     steps.join(";")
 }
 
-/// Waits for the last parts to close and makes `webcam.mp4` in `out`, as long
-/// as the audio. Blocking. False when the camera recorded nothing.
-pub fn export(staging: &Path, out: &Path, plan: Plan) -> bool {
-    for mut child in plan.closing {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
+#[derive(Debug, PartialEq)]
+pub enum Video {
+    Unused,
+    Saved,
+}
+
+pub fn segment_count(staging: &Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(staging)? {
+        let file = entry?.file_name();
+        let name = file.to_string_lossy();
+        if name.starts_with("webcam-") && name.ends_with(".mkv") {
+            count += 1;
         }
-        let _ = child.kill();
-        let _ = child.wait();
     }
-    let parts: Vec<(PathBuf, f64, f64)> = plan
-        .parts
-        .into_iter()
-        .filter(|(path, _, _)| std::fs::metadata(path).is_ok_and(|m| m.len() > 0))
-        .collect();
+    Ok(count)
+}
+
+impl Plan {
+    /// Reap every encoder even when no meeting directory could be reserved.
+    /// Only timings go on disk. Recovery derives all filenames from staging.
+    pub fn prepare(mut self, staging: &Path) -> std::io::Result<Self> {
+        let path = staging.join("webcam.json");
+        for mut child in self.closing.drain(..) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            if !child.wait().is_ok_and(|status| status.success()) {
+                self.failed = true;
+            }
+        }
+        if !self.parts.is_empty() {
+            let times: Vec<_> = self.parts.iter().map(|(_, a, b)| (*a, *b)).collect();
+            crate::storage::write(&path, serde_json::to_vec(&(self.total, times))?)?;
+        } else if path.try_exists()? {
+            let (total, times): (f64, Vec<(f64, f64)>) =
+                serde_json::from_slice(&std::fs::read(path)?)?;
+            self.total = total;
+            self.parts = times
+                .into_iter()
+                .enumerate()
+                .map(|(i, (a, b))| (segment(staging, i as u32), a, b))
+                .collect();
+        }
+        if self.failed {
+            return Err(std::io::Error::other("camera capture failed"));
+        }
+        if self.parts.len() != segment_count(staging)? {
+            return Err(std::io::Error::other(
+                "camera segments and saved timings do not match",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+pub fn export(staging: &Path, out: &Path, plan: Plan) -> std::io::Result<Video> {
+    let parts = plan.parts;
     if parts.is_empty() {
-        return false;
+        return Ok(Video::Unused);
+    }
+    for (path, start, end) in &parts {
+        if end <= start {
+            return Err(std::io::Error::other("incomplete webcam timing"));
+        }
+        crate::storage::verify(path)?;
     }
     let mut command = Command::new("ffmpeg");
-    command.args(["-hide_banner", "-loglevel", "error", "-y"]).stdin(Stdio::null());
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-n",
+            "-xerror",
+            "-abort_on",
+            "empty_output",
+        ])
+        .stdin(Stdio::null());
     if joined_up(&parts, plan.total) {
         let list = staging.join("webcam.txt");
-        if std::fs::write(&list, concat_list(&parts)).is_err() {
-            return false;
-        }
+        crate::storage::write(&list, concat_list(&parts))?;
         command
             .args(["-f", "concat", "-safe", "0", "-i"])
             .arg(&list)
@@ -439,16 +524,50 @@ pub fn export(staging: &Path, out: &Path, plan: Plan) -> bool {
             .args(["-filter_complex", &padded_filter(&parts, plan.total), "-map", "[v]"])
             .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]);
     }
-    command
+    let target = out.join(FILE);
+    let status = command
         .args(["-movflags", "+faststart"])
-        .arg(out.join(FILE))
-        .status()
-        .is_ok_and(|status| status.success())
+        .arg(&target)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "webcam conversion failed ({status})"
+        )));
+    }
+    crate::storage::verify(&target)?;
+    Ok(Video::Saved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_camera_is_distinct_from_missing_or_untracked_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path();
+        let unused = Plan::default().prepare(staging).unwrap();
+        assert_eq!(export(staging, staging, unused).unwrap(), Video::Unused);
+        std::fs::write(segment(staging, 0), b"partial").unwrap();
+        assert!(Plan::default().prepare(staging).is_err());
+        let plan = Plan {
+            parts: vec![
+                (segment(staging, 0), 0.0, 1.0),
+                (segment(staging, 1), 1.0, 2.0),
+            ],
+            total: 2.0,
+            ..Default::default()
+        };
+        assert!(plan.prepare(staging).is_err());
+        std::fs::write(segment(staging, 1), []).unwrap();
+        let prepared = Plan::default().prepare(staging).unwrap();
+        let retry = Plan::default().prepare(staging).unwrap();
+        assert_eq!(retry.parts, prepared.parts);
+        assert!(export(staging, staging, retry).is_err());
+        assert!(segment(staging, 0).exists());
+        std::fs::write(segment(staging, 2), b"extra").unwrap();
+        assert!(Plan::default().prepare(staging).is_err());
+    }
 
     #[test]
     fn the_toggle_records_a_real_camera() {

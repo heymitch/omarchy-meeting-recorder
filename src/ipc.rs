@@ -31,8 +31,10 @@ const MAX_LINE: usize = 4096;
 
 #[derive(Clone, Default)]
 pub struct Status {
-    /// idle, recording, paused, stopping, transcribing or done
+    /// idle, starting, recording, paused, stopping, transcribing or done
     pub state: &'static str,
+    pub recording_id: Option<String>,
+    pub error: Option<String>,
     pub started_at: i64,
     /// Seconds spent paused so far, and when the current pause began (0: not paused).
     pub paused_secs: i64,
@@ -45,12 +47,19 @@ pub struct Status {
 
 pub type SharedStatus = Arc<Mutex<Status>>;
 /// One status per open window; the socket reports the busiest.
-pub type Statuses = Arc<Mutex<Vec<SharedStatus>>>;
+#[derive(Default)]
+pub struct WindowStatuses {
+    pub windows: Mutex<Vec<SharedStatus>>,
+    // Remains visible when a different window becomes the busiest.
+    pub last_stopped_id: Mutex<Option<String>>,
+}
+
+pub type Statuses = Arc<WindowStatuses>;
 
 /// How much a window's state matters to the bar: the one recording first.
 fn rank(state: &str) -> u8 {
     match state {
-        "recording" | "paused" => 4,
+        "starting" | "recording" | "paused" => 4,
         "stopping" => 3,
         "transcribing" => 2,
         "done" => 1,
@@ -61,6 +70,7 @@ fn rank(state: &str) -> u8 {
 /// The status the bar widget shows: the busiest window's.
 pub fn busiest(statuses: &Statuses) -> Status {
     statuses
+        .windows
         .lock()
         .unwrap()
         .iter()
@@ -150,8 +160,16 @@ pub fn serve(
                 now()
             };
             let busy = recording || snapshot.state == "transcribing";
+            let error = if taking {
+                crate::audio::errors(mic.recording_error(), system.recording_error())
+            } else {
+                snapshot.error
+            };
             let line = serde_json::json!({
                 "state": snapshot.state,
+                "recording_id": snapshot.recording_id,
+                "last_stopped_id": *statuses.last_stopped_id.lock().unwrap(),
+                "error": error,
                 "elapsed": if taking { (until - snapshot.started_at - snapshot.paused_secs).max(0) } else { 0 },
                 "title": snapshot.title,
                 "mic": round(to_meter(mic.recent_peak(3))),
@@ -196,8 +214,19 @@ fn read_commands(stream: UnixStream, commands: &async_channel::Sender<Command>) 
     }
 }
 
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn parse_command(line: &str) -> Option<Command> {
     let line = line.trim();
+    if let Some(args) = line.strip_prefix("start-owned ") {
+        let (id, _) = args.split_once(' ')?;
+        return valid_id(id).then(|| ("start-owned", args.to_owned()));
+    }
+    if let Some(id) = line.strip_prefix("stop-owned ") {
+        return valid_id(id).then(|| ("stop-owned", id.to_owned()));
+    }
     let (name, title) = match line.split_once(' ') {
         Some(("start", title)) => ("start", title.trim()),
         Some(("notes", path)) => ("notes", path.trim()),
@@ -279,11 +308,18 @@ pub fn wait(audio_only: bool) -> bool {
             };
             let state = status["state"].as_str().unwrap_or_default();
             let folder = status["folder"].as_str().unwrap_or_default();
+            if (busy || state == "transcribing") && status["error"].is_string() {
+                eprintln!("{APP_NAME}: recording incomplete");
+                return false;
+            }
             if let Some(done) = finished(state, folder, busy, audio_only) {
                 println!("{done}");
                 return true;
             }
-            busy |= matches!(state, "recording" | "paused" | "stopping" | "transcribing");
+            busy |= matches!(
+                state,
+                "starting" | "recording" | "paused" | "stopping" | "transcribing"
+            );
         }
     }
 }
@@ -302,11 +338,36 @@ fn round(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// One complete snapshot for the watcher. An interrupted read is never "off".
+pub fn status() -> std::io::Result<()> {
+    match UnixStream::connect(socket_path()) {
+        Ok(stream) => {
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut line = String::new();
+            BufReader::new(stream)
+                .take(MAX_LINE as u64)
+                .read_line(&mut line)?;
+            if !line.ends_with('\n') {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            print!("{line}");
+            Ok(())
+        }
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            println!(r#"{{"state":"off"}}"#);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `omarchy-meeting-recorder watch`: relay the app's state lines to stdout.
 pub fn watch() {
     let mut stdout = std::io::stdout();
     loop {
-        if let Ok(stream) = UnixStream::connect(socket_path()) {
+        let connection = UnixStream::connect(socket_path());
+        let offline = matches!(&connection, Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused));
+        if let Ok(stream) = connection {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             loop {
@@ -326,7 +387,8 @@ pub fn watch() {
                 }
             }
         }
-        if writeln!(stdout, r#"{{"state":"off"}}"#)
+        let state = if offline { "off" } else { "unknown" };
+        if writeln!(stdout, r#"{{"state":"{state}"}}"#)
             .and_then(|_| stdout.flush())
             .is_err()
         {
@@ -346,6 +408,27 @@ mod tests {
             title: title.into(),
             ..Default::default()
         }))
+    }
+
+    #[test]
+    fn scoped_commands_require_an_id_and_cannot_become_an_unscoped_stop() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            parse_command(&format!("start-owned {id} Test")),
+            Some(("start-owned", format!("{id} Test")))
+        );
+        assert_eq!(
+            parse_command(&format!("stop-owned {id}")),
+            Some(("stop-owned", id.into()))
+        );
+        for line in [
+            "stop-owned",
+            "stop-owned garbage",
+            "start-owned abc Meeting",
+            "stop-owned  ",
+        ] {
+            assert_eq!(parse_command(line), None);
+        }
     }
 
     #[test]
@@ -409,13 +492,21 @@ mod tests {
     fn the_bar_follows_the_busiest_window() {
         let statuses = Statuses::default();
         assert_eq!(busiest(&statuses).state, "idle");
-        statuses.lock().unwrap().extend([
+        statuses.windows.lock().unwrap().extend([
             status("done", "Old meeting"),
             status("transcribing", "Weekly"),
             status("idle", ""),
         ]);
         assert_eq!(busiest(&statuses).title, "Weekly");
         statuses
+            .windows
+            .lock()
+            .unwrap()
+            .push(status("starting", "Camera"));
+        assert_eq!(busiest(&statuses).title, "Camera");
+        statuses.windows.lock().unwrap().pop();
+        statuses
+            .windows
             .lock()
             .unwrap()
             .push(status("recording", "Standup"));

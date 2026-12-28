@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -29,10 +29,83 @@ struct Inner {
     paused: bool,
 }
 
-struct Recording {
-    file: BufWriter<File>,
+trait Track: Write {
+    fn sync(&self) -> io::Result<()>;
+}
+
+impl Track for File {
+    fn sync(&self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+struct Recording<T = File> {
+    file: T,
+    error: Option<String>,
     /// Where the recording is, so audio that never came becomes silence.
     timeline: Timeline,
+}
+
+impl<T: Track> Recording<T> {
+    fn new(file: T, now: Instant) -> Self {
+        Self {
+            file,
+            error: None,
+            timeline: Timeline::new(now),
+        }
+    }
+
+    fn chunk(&mut self, now: Instant, bytes: &[u8], chunks: u64) {
+        if self.error.is_some() {
+            return;
+        }
+        let missing = self.timeline.missing_before(now);
+        let result = write_silence(self, missing)
+            .and_then(|_| self.write_all(bytes))
+            .and_then(|_| {
+                if chunks.is_multiple_of(50) {
+                    self.flush()?;
+                }
+                if chunks.is_multiple_of(1500) {
+                    self.file.sync()?;
+                }
+                Ok(())
+            });
+        if let Err(e) = result {
+            self.error = Some(e.to_string());
+        }
+    }
+
+    fn finish(mut self) -> Option<String> {
+        if let Err(e) = self.flush().and_then(|_| self.file.sync()) {
+            self.error.get_or_insert_with(|| e.to_string());
+        }
+        self.error
+    }
+}
+
+// Write 20 ms at a time directly to the file. A short write followed by an
+// error counts only the complete frames that reached the kernel.
+impl<T: Write> Write for Recording<T> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(bytes)?;
+        let written = self.timeline.partial + n;
+        self.timeline.partial = written % FRAME_BYTES;
+        self.timeline.wrote((written / FRAME_BYTES) as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub fn errors(mic: Option<String>, computer: Option<String>) -> Option<String> {
+    let messages: Vec<_> = [("Microphone", mic), ("Computer", computer)]
+        .into_iter()
+        .filter_map(|(name, err)| err.map(|e| format!("{name}: {e}")))
+        .collect();
+    (!messages.is_empty()).then(|| messages.join(", "))
 }
 
 #[derive(Clone)]
@@ -61,12 +134,12 @@ impl Source {
 
     /// Tees the raw stream (s16le, RATE, CHANNELS) into `path` from now on.
     pub fn start_recording(&self, path: &Path) -> std::io::Result<()> {
-        let file = BufWriter::new(File::create(path)?);
         let mut inner = self.inner.lock().unwrap();
-        inner.recording = Some(Recording {
-            file,
-            timeline: Timeline::new(Instant::now()),
-        });
+        if inner.recording.is_some() {
+            return Err(io::Error::other("Track already recording"));
+        }
+        let file = crate::storage::create(path)?;
+        inner.recording = Some(Recording::new(file, Instant::now()));
         inner.paused = false;
         Ok(())
     }
@@ -79,10 +152,13 @@ impl Source {
         }
     }
 
-    pub fn stop_recording(&self) {
-        if let Some(mut recording) = self.inner.lock().unwrap().recording.take() {
-            let _ = recording.file.flush();
-        }
+    pub fn recording_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().recording.as_ref()?.error.clone()
+    }
+
+    pub fn stop_recording(&self) -> Option<String> {
+        let recording = self.inner.lock().unwrap().recording.take()?;
+        recording.finish()
     }
 
     pub fn levels(&self) -> Vec<f32> {
@@ -152,20 +228,12 @@ fn capture(device: &str, shared: &Mutex<Inner>) {
         let inner = &mut *guard;
         inner.levels.pop_front();
         inner.levels.push_back(peak);
-        if let Some(Recording { file, timeline }) = inner.recording.as_mut() {
-            timeline.heard(now.saturating_duration_since(asked), chunks == 1);
-            if inner.paused {
-                continue;
-            }
-            let missing = timeline.missing_before(now);
-            let _ = write_silence(file, missing);
-            timeline.wrote(missing + (CHUNK_BYTES / FRAME_BYTES) as u64);
-            let _ = file.write_all(&buf);
-            if chunks.is_multiple_of(50) {
-                let _ = file.flush();
-            }
-            if chunks.is_multiple_of(1500) {
-                let _ = file.get_ref().sync_data();
+        if let Some(recording) = inner.recording.as_mut() {
+            recording
+                .timeline
+                .heard(now.saturating_duration_since(asked), chunks == 1);
+            if !inner.paused {
+                recording.chunk(now, &buf, chunks);
             }
         }
     }
@@ -183,6 +251,7 @@ struct Timeline {
     paused_at: Option<Instant>,
     /// Frames in the file, silence included.
     frames: u64,
+    partial: usize,
     /// Set when nothing came for a while, until the next chunk is written.
     quiet: bool,
 }
@@ -193,6 +262,7 @@ impl Timeline {
             origin: at,
             paused_at: None,
             frames: 0,
+            partial: 0,
             quiet: false,
         }
     }
@@ -260,6 +330,85 @@ mod tests {
     use super::*;
 
     const CHUNK_FRAMES: u64 = (CHUNK_BYTES / FRAME_BYTES) as u64;
+
+    #[derive(Default)]
+    struct Faulty {
+        remaining: usize,
+        flush_fails: bool,
+        sync_fails: bool,
+    }
+
+    impl Write for Faulty {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::other("disk full"));
+            }
+            let n = self.remaining.min(bytes.len()).min(5);
+            self.remaining -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.flush_fails {
+                Err(io::Error::other("flush"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Track for Faulty {
+        fn sync(&self) -> io::Result<()> {
+            if self.sync_fails {
+                Err(io::Error::other("sync"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn partial_write_latches_first_error_and_counts_only_complete_frames() {
+        let start = Instant::now();
+        for silence in [false, true] {
+            let mut r = Recording::new(
+                Faulty {
+                    remaining: 11,
+                    flush_fails: true,
+                    sync_fails: true,
+                },
+                start,
+            );
+            r.timeline.heard(ms(20), silence);
+            r.chunk(start + ms(500), &[1; CHUNK_BYTES], 1);
+            assert_eq!(r.error.as_deref(), Some("disk full"));
+            assert_eq!(r.timeline.frames, 2);
+            r.file.remaining = 64;
+            r.chunk(start + ms(520), &[1; 4], 2);
+            assert_eq!(r.file.remaining, 64);
+            assert_eq!(r.finish().as_deref(), Some("disk full"));
+        }
+    }
+
+    #[test]
+    fn periodic_and_final_flush_or_sync_failures_reach_stop() {
+        for flush in [true, false] {
+            for chunk in [1, 1500] {
+                let mut r = Recording::new(
+                    Faulty {
+                        remaining: 12,
+                        flush_fails: flush,
+                        sync_fails: !flush,
+                    },
+                    Instant::now(),
+                );
+                r.chunk(Instant::now(), &[1; 12], chunk);
+                assert_eq!(r.timeline.frames, 3);
+                assert_eq!(r.error.is_some(), chunk == 1500);
+                let message = if flush { "flush" } else { "sync" };
+                assert_eq!(r.finish().as_deref(), Some(message));
+            }
+        }
+    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

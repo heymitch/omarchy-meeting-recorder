@@ -18,6 +18,7 @@ mod nemotron;
 mod player;
 mod settings;
 mod notes;
+mod storage;
 mod theme;
 mod transcribe;
 mod ui;
@@ -120,6 +121,7 @@ fn send_or_open(lines: Vec<String>) -> glib::ExitCode {
 }
 
 fn main() -> glib::ExitCode {
+    storage::init();
     match std::env::args().nth(1).as_deref() {
         None => ui::run(None),
         Some("--version" | "-V") => {
@@ -130,6 +132,27 @@ fn main() -> glib::ExitCode {
             };
             println!("{APP_NAME} {} ({backend})", env!("CARGO_PKG_VERSION"));
             glib::ExitCode::SUCCESS
+        }
+        Some("status") => match ipc::status() {
+            Ok(()) => glib::ExitCode::SUCCESS,
+            Err(_) => glib::ExitCode::FAILURE,
+        },
+        Some("start-owned" | "stop-owned") => {
+            let args: Vec<_> = std::env::args().skip(1).collect();
+            let Some(id) = args.get(1).filter(|id| ipc::valid_id(id)) else {
+                return glib::ExitCode::from(2);
+            };
+            if args[0] == "start-owned" {
+                let title = ipc::start_line(&args[2..]);
+                let Some(name) = title.strip_prefix("start ") else {
+                    return glib::ExitCode::from(2);
+                };
+                send_or_open(vec![format!("start-owned {id} {name}")])
+            } else if args.len() == 2 && ipc::send(&format!("stop-owned {id}")) {
+                glib::ExitCode::SUCCESS
+            } else {
+                glib::ExitCode::FAILURE
+            }
         }
         Some("watch") => {
             ipc::watch();
@@ -148,7 +171,7 @@ fn main() -> glib::ExitCode {
             if ipc::wait(std::env::args().any(|arg| arg == "--audio")) {
                 glib::ExitCode::SUCCESS
             } else {
-                eprintln!("{APP_NAME}: the recorder closed before the meeting was done");
+                eprintln!("{APP_NAME}: the meeting did not finish successfully");
                 glib::ExitCode::FAILURE
             }
         }
@@ -182,6 +205,9 @@ fn main() -> glib::ExitCode {
             println!("  stop          stop the running recording (for a keybinding)");
             println!("  compact       switch the recording window between full and compact");
             println!("  pause         pause or resume the running recording");
+            println!("  status        print one recorder state as JSON");
+            println!("  start-owned <id> <name>  start with a fresh 32-digit hexadecimal recording ID");
+            println!("  stop-owned <id>          request a stop for that ID only");
             println!("  watch         stream the recorder state as NDJSON, for the bar widget");
             println!(
                 "  wait          wait until the recording is done and print its folder (--audio: once the audio is saved)"
