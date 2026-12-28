@@ -2,6 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -114,6 +115,7 @@ pub fn export_audio(mic_raw: &Path, system_raw: &Path, out: &Path, format: Forma
     for path in [mic_raw, system_raw] {
         if OpenOptions::new()
             .create(true)
+            .mode(0o600)
             .append(true)
             .open(path)
             .is_err()
@@ -125,7 +127,7 @@ pub fn export_audio(mic_raw: &Path, system_raw: &Path, out: &Path, format: Forma
         return false;
     }
     if std::fs::metadata(mic_raw).map(|m| m.len()).unwrap_or(0) == 0 {
-        return true; // nothing was recorded
+        return false; // no output to verify
     }
 
     let rate = RATE.to_string();
@@ -196,11 +198,19 @@ pub fn export_audio(mic_raw: &Path, system_raw: &Path, out: &Path, format: Forma
 
     jobs.iter().all(|args| {
         Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error"])
+            .args([
+                "-n",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-abort_on",
+                "empty_output",
+            ])
             .args(args)
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+            && crate::storage::verify(Path::new(args.last().unwrap())).is_ok()
     })
 }
 
@@ -217,7 +227,7 @@ pub fn tracks(meeting_dir: &Path) -> (PathBuf, PathBuf) {
 /// Writes both raw tracks as mono Opus into `meeting_dir/.tracks`.
 pub fn export_tracks(mic_raw: &Path, system_raw: &Path, meeting_dir: &Path) -> bool {
     let (mic, computer) = tracks(meeting_dir);
-    if std::fs::create_dir_all(meeting_dir.join(TRACKS_DIR)).is_err() {
+    if crate::storage::private_dir(&meeting_dir.join(TRACKS_DIR)).is_err() {
         return false;
     }
     let (rate, channels) = (RATE.to_string(), CHANNELS.to_string());
@@ -226,7 +236,10 @@ pub fn export_tracks(mic_raw: &Path, system_raw: &Path, meeting_dir: &Path) -> b
         .all(|(raw, target)| {
             Command::new("ffmpeg")
                 .args([
-                    "-y",
+                    "-n",
+                    "-xerror",
+                    "-abort_on",
+                    "empty_output",
                     "-loglevel",
                     "error",
                     "-f",
@@ -243,7 +256,77 @@ pub fn export_tracks(mic_raw: &Path, system_raw: &Path, meeting_dir: &Path) -> b
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
+                && crate::storage::verify(target).is_ok()
         })
+}
+
+/// Export each independent part even if another one fails. Staging is the
+/// recovery source until all requested outputs (including metadata) are safe.
+pub fn save(
+    staging: &Path,
+    preferred: &Path,
+    manifest: &crate::meeting::Manifest,
+    webcam: crate::webcam::Plan,
+    notes: Option<String>,
+    capture_error: Option<String>,
+) -> std::io::Result<(PathBuf, Vec<String>)> {
+    use crate::{meeting, notes::NOTES_FILE, storage, webcam};
+    let mut problems = Vec::new();
+    let plan = webcam.prepare(staging);
+    let backup = staging.join(NOTES_FILE);
+    let notes = match notes {
+        Some(text) => {
+            if let Err(e) = storage::write(&backup, &text) {
+                problems.push(format!("Could not stage notes: {e}"));
+            }
+            Some(text)
+        }
+        None if backup.try_exists()? => Some(std::fs::read_to_string(backup)?),
+        None => None,
+    };
+    let out = storage::reserve(preferred)?;
+    let mic = staging.join("mic.raw");
+    let system = staging.join("system.raw");
+    if let Some(error) = capture_error {
+        // Padding would change the only copy of the damaged track.
+        problems.push(format!("Audio capture incomplete: {error}"));
+    } else if !export_audio(&mic, &system, &out, manifest.format) {
+        problems.push("Could not save the audio".into());
+    }
+    if !export_tracks(&mic, &system, &out) {
+        problems.push("Could not save both isolated tracks".into());
+    }
+    if let Err(e) = plan.and_then(|plan| webcam::export(staging, &out, plan)) {
+        problems.push(format!("Could not save webcam video: {e}"));
+    }
+    if let Err(e) = meeting::write(&out, manifest) {
+        problems.push(format!("Could not save the manifest: {e}"));
+    }
+    if let Some(text) = notes
+        && let Err(e) = storage::write(out.join(NOTES_FILE), text)
+    {
+        problems.push(format!("Could not save the notes: {e}"));
+    }
+    for dir in [&out.join(TRACKS_DIR), &out, out.parent().unwrap()] {
+        if let Err(e) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+            problems.push(format!("Could not sync {}: {e}", dir.display()));
+        }
+    }
+    Ok((out, problems))
+}
+
+pub fn finish(staging: &Path, mut problems: Vec<String>) -> Option<String> {
+    if problems.is_empty() {
+        match std::fs::remove_dir_all(staging) {
+            Ok(()) => return None,
+            Err(e) => problems.push(format!("Could not remove staging: {e}")),
+        }
+    }
+    Some(format!(
+        "{}. Sources kept in {}. Reopen the recorder to retry.",
+        problems.join(". "),
+        staging.display()
+    ))
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -283,6 +366,121 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap()
+    }
+
+    fn manifest() -> crate::meeting::Manifest {
+        crate::meeting::Manifest {
+            recording_id: Some("f".repeat(32)),
+            title: "Weekly".into(),
+            started_at: 100,
+            duration_secs: 1,
+            format: Format::Mono,
+            language: "en".into(),
+            speakers: vec![],
+            labels: vec![],
+            imported: None,
+            speaker_count: None,
+            model: None,
+            chapters: vec![],
+            chapters_by: None,
+        }
+    }
+
+    #[test]
+    fn video_failure_keeps_originals_and_retry_uses_staged_notes_and_segments() {
+        use crate::{storage, webcam};
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = storage::reserve(&tmp.path().join("staging")).unwrap();
+        let target = tmp.path().join("Meetings/Weekly");
+        tone(&stage.join("mic.raw"), 0.1, 1);
+        tone(&stage.join("system.raw"), 0.5, 1);
+        let segment = stage.join("webcam-000.mkv");
+        storage::write(stage.join("webcam.json"), "[1.0,[[0.0,1.0]]]").unwrap();
+        storage::write(&segment, "broken camera data").unwrap();
+        let (out, problems) = save(
+            &stage,
+            &target,
+            &manifest(),
+            webcam::Plan::default(),
+            Some("notes".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(finish(&stage, problems).unwrap().contains("webcam"));
+        assert_eq!(std::fs::read(&segment).unwrap(), b"broken camera data");
+        for path in ["audio.ogg", ".tracks/mic.ogg", ".tracks/computer.ogg"] {
+            storage::verify(&out.join(path)).unwrap();
+        }
+        let audio = std::fs::read(out.join("audio.ogg")).unwrap();
+        // Simulate repair of the segment before retrying in a fresh folder.
+        std::fs::remove_file(&segment).unwrap();
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=s=32x32:d=1",
+                    "-c:v",
+                    "mpeg4"
+                ])
+                .arg(&segment)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (retry, problems) = save(
+            &stage,
+            &target,
+            &manifest(),
+            webcam::Plan::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(finish(&stage, problems).is_none());
+        assert!(!stage.exists());
+        assert_ne!(out, retry);
+        assert_eq!(std::fs::read(out.join("audio.ogg")).unwrap(), audio);
+        assert_eq!(std::fs::read(retry.join("notes.md")).unwrap(), b"notes");
+        assert_eq!(
+            crate::meeting::open(&retry).unwrap().1.recording_id,
+            manifest().recording_id
+        );
+        storage::verify(&retry.join(webcam::FILE)).unwrap();
+    }
+
+    #[test]
+    fn capture_manifest_and_notes_faults_retain_the_partial_track() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = crate::storage::reserve(&tmp.path().join("capture")).unwrap();
+        tone(&stage.join("mic.raw"), 0.1, 1);
+        tone(&stage.join("system.raw"), 0.1, 2);
+        let original = std::fs::read(stage.join("mic.raw")).unwrap();
+        let mut meta = manifest();
+        meta.title = "x".repeat(256);
+        std::fs::create_dir(stage.join(crate::notes::NOTES_FILE)).unwrap();
+        let (_, problems) = save(
+            &stage,
+            &tmp.path().join("meeting"),
+            &meta,
+            crate::webcam::Plan::default(),
+            Some("original notes".into()),
+            Some("Microphone: sync failed".into()),
+        )
+        .unwrap();
+        let message = finish(&stage, problems).unwrap();
+        assert!(
+            message.contains("sync failed")
+                && message.contains("manifest")
+                && message.contains("notes"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(stage.join("mic.raw")).unwrap(), original);
     }
 
     #[test]

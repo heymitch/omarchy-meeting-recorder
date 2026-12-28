@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Start Meeting Recorder when a Zoom call, Google Meet, or Slack huddle opens,
+and stop it when that call ends.
+
+Zoom Workplace on its own does not start a recording. A Zoom window that is
+not the home shell does, as do Meet tabs that carry a meeting code and Slack
+windows whose title says huddle. Calls already open when this starts are
+ignored until they close and open again.
+
+A call has ended when its window is gone and only the recorder or Friday's
+voice listener uses the mic for STOP_GRACE seconds. Switching Brave tabs hides a Meet
+title but keeps the microphone, so it does not stop the recording. Only
+recordings this watcher started are stopped.
+
+parec is a name for the pacat binary, so Pulse reports the recorder's own
+capture as pacat. That capture does not count as the microphone being in use.
+
+A recording also stops when both meters stay under SILENCE_LEVEL for
+SILENCE_STOP seconds. Room tone on this mic sits near 0.1; 0.25 is above
+that and below speech, so a call left open with nobody talking ends itself.
+
+A new call starts recording even while the previous meeting is still being
+transcribed: the recorder opens a second window for it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+# Prefer the locally installed build with scoped recording commands.
+_FORK = Path.home() / ".local/bin/omarchy-meeting-recorder"
+RECORDER = str(_FORK) if _FORK.exists() else "/usr/bin/omarchy-meeting-recorder"
+HYPRCTL = "/usr/bin/hyprctl"
+PACTL = "/usr/bin/pactl"
+NOTIFY = "/usr/share/omarchy/bin/omarchy-notification-send"
+STOP_GRACE = 20
+TICK = 5
+# Meter level from the recorder's watch line. Room tone is ~0.1; speech is higher.
+SILENCE_LEVEL = 0.25
+SILENCE_STOP = 10 * 60
+RECORDER_BINARIES = {"parec", "omarchy-meeting-recorder"}
+RECORDER_APPS = {"parec", "omarchy-meeting-recorder"}
+MEET_CODE = re.compile(r"\b[a-z]{3}-[a-z]{4}-[a-z]{3}\b", re.I)
+ZOOM_HELPERS = (
+    "as_toolbar",
+    "zoom_linux_float_video",
+    "annotate_toolbar",
+    "cpt_frame",
+    "zoom_linux_float_message",
+)
+ZOOM_SHELL = {
+    "zoom",
+    "zoom workplace",
+    "home",
+    "team chat",
+    "meetings",
+    "calendar",
+    "whiteboard",
+    "whiteboards",
+    "contacts",
+    "mail",
+    "docs",
+    "clips",
+    "notes",
+    "settings",
+    "profile",
+    "sign in",
+    "schedule",
+    "scheduler",
+    "apps",
+    "search",
+    "zoom - free account",
+}
+
+
+@dataclass(frozen=True)
+class Call:
+    key: str
+    name: str
+
+
+@dataclass
+class Ours:
+    """The recording this watcher started, and since when its call looks over."""
+    call: Call
+    recording_id: str
+    confirmed: bool = False
+    stop_reason: str | None = None
+    retry_at: float = 0
+    retry_delay: int = TICK
+    warn_at: float = 0
+    over_since: float | None = None
+    quiet_since: float | None = None
+
+
+def tidy(title: str) -> str:
+    return " ".join(title.strip().lower().split())
+
+
+def zoom_role(title: str) -> str:
+    low = tidy(title)
+    if any(helper in low for helper in ZOOM_HELPERS):
+        return "helper"
+    if low in {"menu window", "meeting chat", "participants", "chat", "invite"}:
+        return "companion"
+    if not low or low in ZOOM_SHELL or low.startswith("zoom workplace -") or low.endswith("zoom workplace"):
+        return "shell"
+    return "meeting"
+
+
+def meet_key(title: str) -> str | None:
+    low = tidy(title)
+    bare = re.sub(r"\s+-\s+brave$", "", low).strip()
+    code = MEET_CODE.search(title)
+    if code and ("meet" in low or "google meet" in low):
+        return "meet:" + code.group(0).lower()
+    named = re.fullmatch(r"meet\s+[-–]\s+(.+)", bare)
+    if named and named[1] not in {"home", "ready to join", "you left the meeting", "brave"}:
+        return "meet:" + bare
+    # The Meet app window names the meeting first: "Design review | Google Meet".
+    if re.search(r"\S\s*[|\-–]\s*google meet$", bare):
+        return "meet:" + bare
+    return None
+
+
+def calls_from_windows(windows: list[tuple[str, str, str]]) -> list[Call]:
+    """windows are (address, class, title). Address is unused by the matcher."""
+    found: list[Call] = []
+    zoom_meeting = ""
+    zoom_live = False
+    for _address, cls, title in windows:
+        kind = cls.strip().lower()
+        if kind == "zoom":
+            role = zoom_role(title)
+            if role == "meeting":
+                zoom_live = True
+                zoom_meeting = zoom_meeting or title.strip()
+            elif role in {"helper", "companion"}:
+                zoom_live = True
+        elif kind == "slack" and re.search(r"\bhuddle\b", title, re.I):
+            label = re.sub(r"\s+-\s+Slack$", "", title.strip(), flags=re.I)
+            found.append(Call("huddle:" + tidy(label), f"Slack: {label}"[:80]))
+        elif kind.startswith("brave") or "meet.google" in kind or kind in {"google-chrome", "chromium"}:
+            key = meet_key(title)
+            if key:
+                label = re.sub(r"\s+-\s+Brave$", "", title.strip(), flags=re.I)
+                found.append(Call(key, f"Meet: {label}"[:80]))
+    if zoom_live:
+        found.append(Call("zoom", f"Zoom: {zoom_meeting or 'meeting'}"[:80]))
+    return found
+
+
+def hypr_socket() -> Path:
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    sockets = sorted((runtime / "hypr").glob("*/.socket2.sock"), key=lambda path: path.stat().st_mtime)
+    if not sockets:
+        raise RuntimeError(f"no Hyprland socket under {runtime}/hypr")
+    return sockets[-1]
+
+
+def current_windows() -> list[tuple[str, str, str]]:
+    result = subprocess.run([HYPRCTL, "clients", "-j"], check=True, capture_output=True, text=True, timeout=5)
+    clients = json.loads(result.stdout)
+    windows = []
+    for client in clients:
+        windows.append((
+            str(client.get("address") or ""),
+            str(client.get("class") or ""),
+            str(client.get("title") or ""),
+        ))
+    return windows
+
+
+ACTIVE = {"starting", "recording", "paused"}
+INACTIVE = {"idle", "stopping", "done", "transcribing"}
+
+
+def watch_status() -> dict:
+    """One bounded snapshot. A disconnect or a broken reply proves nothing."""
+    try:
+        reply = subprocess.run([RECORDER, "status"], capture_output=True,
+                               text=True, timeout=3, check=True)
+        status = json.loads(reply.stdout)
+        if isinstance(status, dict):
+            state = status.get("state")
+            if state == "off":
+                return {"state": "off"}
+            if isinstance(state, str) and state in ACTIVE | INACTIVE:
+                session = status.get("recording_id")
+                if state not in ACTIVE or (isinstance(session, str) and re.fullmatch("[0-9a-f]{32}", session)):
+                    return status
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return {"state": "unknown"}
+
+
+def friday_voice(props: dict) -> bool:
+    """Only ignore pw-record when PipeWire confirms it belongs to Friday."""
+    client = str(props.get("client.id", ""))
+    if props.get("application.name") != "pw-record" or not client.isdecimal():
+        return False
+    try:
+        result = subprocess.run(["/usr/bin/pw-dump", client], check=True,
+                                capture_output=True, text=True, timeout=2)
+        [owner] = json.loads(result.stdout)
+        if owner["type"] != "PipeWire:Interface:Client" or owner["id"] != int(client):
+            return False
+        pid = int(owner["info"]["props"]["pipewire.sec.pid"])
+        return Path(f"/proc/{pid}/cgroup").read_text().strip().endswith("/friday-live.service")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
+
+
+def source_outputs() -> list[tuple[str, str]]:
+    """(binary, application name) for each program recording an audio source."""
+    try:
+        result = subprocess.run([PACTL, "-f", "json", "list", "source-outputs"],
+                                capture_output=True, text=True, timeout=5, check=True)
+        outputs = json.loads(result.stdout or "[]")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return [("unknown", "")]  # Unsure counts as in use, so nothing stops by mistake.
+    found = []
+    for output in outputs:
+        props = output.get("properties") or {}
+        if friday_voice(props):
+            continue
+        found.append((
+            str(props.get("application.process.binary") or "unknown"),
+            str(props.get("application.name") or ""),
+        ))
+    return found
+
+
+def is_recorder(binary: str, app: str) -> bool:
+    """True for the meeting recorder's own capture, including parec-as-pacat."""
+    name = Path(binary).name
+    app_name = app.strip().lower()
+    if name in RECORDER_BINARIES or app_name in RECORDER_APPS:
+        return True
+    return name == "pacat" and app_name == "parec"
+
+
+def mic_in_use(outputs: list[tuple[str, str]]) -> bool:
+    return any(not is_recorder(binary, app) for binary, app in outputs)
+
+
+def notify(headline: str, description: str = "", urgency: str = "low") -> None:
+    command = [NOTIFY, "-u", urgency, "-a", "omarchy-meeting-recorder", headline]
+    if description:
+        command.append(description)
+    try:
+        subprocess.run(command, check=False, capture_output=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        print(headline, file=sys.stderr, flush=True)
+
+
+class Watcher:
+    def __init__(self) -> None:
+        self.seen: set[str] = set()
+        self.ours: Ours | None = None
+        self.pending: Call | None = None
+        self.children: list[subprocess.Popen] = []
+
+    def warn(self, message: str) -> None:
+        assert self.ours is not None
+        now = time.monotonic()
+        if now >= self.ours.warn_at:
+            notify(message, self.ours.call.name, "critical")
+            self.ours.warn_at = now + 30
+
+    def stop_ours(self, why: str) -> None:
+        ours = self.ours
+        assert ours is not None
+        ours.stop_reason = why
+        if time.monotonic() < ours.retry_at:
+            return
+        ours.retry_at = time.monotonic() + ours.retry_delay
+        ours.retry_delay = min(30, ours.retry_delay * 2)
+        try:
+            result = subprocess.run([RECORDER, "stop-owned", ours.recording_id],
+                                    capture_output=True, timeout=3)
+            if result.returncode == 0:
+                # A socket write is not an acknowledgement. Keep polling.
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.warn("Stop failed. Recording may still be running. Retrying.")
+
+    def start_recording(self, call: Call, open_keys: set[str]) -> None:
+        if self.ours:
+            if self.ours.call.key not in open_keys:
+                self.pending = call
+                self.stop_ours("next meeting started")
+            return
+        state = watch_status()["state"]
+        if state == "unknown" or state == "stopping":
+            self.pending = call
+            if state == "unknown":
+                notify("Cannot verify recorder status. Start postponed.", call.name, "critical")
+            return
+        if state in ACTIVE:
+            notify("Meeting Recorder is already busy", f"{call.name} was not started", "normal")
+            return
+        # The cold launcher becomes the app. Keep the request ID even if the
+        # first poll fails, and never claim an unrelated manual start.
+        session = uuid.uuid4().hex
+        try:
+            child = subprocess.Popen([RECORDER, "start-owned", session, call.name],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+        except OSError:
+            notify("Meeting Recorder did not start", call.name, "critical")
+            return
+        self.children.append(child)
+        self.ours = Ours(call, session)
+
+    def remember(self, open_calls: list[Call]) -> None:
+        keys = {call.key for call in open_calls}
+        for call in open_calls:
+            if call.key not in self.seen:
+                self.start_recording(call, keys)
+        self.seen = keys
+
+    def quiet_too_long(self, status: dict) -> bool:
+        """Both meters quiet for SILENCE_STOP. Missing meters never count as quiet."""
+        assert self.ours is not None
+        mic = status.get("mic")
+        computer = status.get("computer")
+        if not isinstance(mic, (int, float)) or not isinstance(computer, (int, float)):
+            self.ours.quiet_since = None
+            return False
+        now = time.monotonic()
+        if float(mic) >= SILENCE_LEVEL or float(computer) >= SILENCE_LEVEL:
+            self.ours.quiet_since = None
+            return False
+        if self.ours.quiet_since is None:
+            self.ours.quiet_since = now
+            return False
+        return now - self.ours.quiet_since >= SILENCE_STOP
+
+    def tick(self) -> None:
+        self.children = [child for child in self.children if child.poll() is None]
+        if self.ours is not None:
+            self.reconcile(watch_status())
+        if self.ours is None and self.pending:
+            call, self.pending = self.pending, None
+            keys = {c.key for c in calls_from_windows(current_windows())}
+            if call.key in keys:
+                self.start_recording(call, keys)
+
+    def reconcile(self, status: dict) -> None:
+        ours = self.ours
+        assert ours is not None
+        state = status.get("state")
+        session = status.get("recording_id")
+        if state in {"off", "unknown", None}:
+            ours.quiet_since = None
+            self.warn("Recording status unknown. Checking again.")
+            return
+        if session == ours.recording_id and status.get("error"):
+            self.warn(f"Recording incomplete. {status['error']}")
+        if session == ours.recording_id and state == "stopping":
+            return
+        if ((status.get("last_stopped_id") == ours.recording_id and session != ours.recording_id)
+                or (session == ours.recording_id and state in INACTIVE)):
+            self.ours = None
+            if ours.stop_reason:
+                notify("Recording stopped", f"{ours.call.name}: {ours.stop_reason}")
+            elif not ours.confirmed:
+                notify("Recording ended before start was confirmed", ours.call.name, "critical")
+            return
+        if state not in ACTIVE or not session:
+            self.warn("Recording unconfirmed. Checking again.")
+            return
+        if session != ours.recording_id:
+            # Only one capture can own the sources. Never send a generic stop.
+            self.ours = None
+            notify("Another recording is active", "Leaving it running", "normal")
+            return
+        if ours.stop_reason:
+            self.warn("Stop unconfirmed. Recording may still be running. Retrying.")
+            self.stop_ours(ours.stop_reason)
+            return
+        if state != "starting" and not ours.confirmed:
+            ours.confirmed = True
+            notify("Recording", ours.call.name)
+        if state == "recording" and self.quiet_too_long(status):
+            self.stop_ours("quiet for 10 minutes")
+            return
+        keys = {call.key for call in calls_from_windows(current_windows())}
+        over = ours.call.key not in keys and not mic_in_use(source_outputs())
+        now = time.monotonic()
+        if not over:
+            ours.over_since = None
+        elif ours.over_since is None:
+            ours.over_since = now
+        elif now - ours.over_since >= STOP_GRACE:
+            self.stop_ours("call ended")
+
+    def follow(self) -> None:
+        self.seen = {call.key for call in calls_from_windows(current_windows())}
+        catch_up = os.environ.get("MEETING_RECORDER_CATCH_UP_KEY")
+        self.seen.discard(catch_up)
+        print(f"watching, ignoring {len(self.seen)} call(s) already open", flush=True)
+        while True:
+            try:
+                path = hypr_socket()
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.connect(str(path))
+                print(f"connected {path}", flush=True)
+                self.remember(calls_from_windows(current_windows()))
+                pending = b""
+                last_tick = time.monotonic()
+                while True:
+                    ready, _, _ = select.select([sock], [], [], TICK)
+                    if ready:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            raise ConnectionError("Hyprland closed the socket")
+                        pending += chunk
+                        *lines, pending = pending.split(b"\n")
+                        events = [line.decode("utf-8", "replace") for line in lines]
+                        if any(e.startswith(("openwindow>>", "windowtitlev2>>", "closewindow>>")) for e in events):
+                            self.remember(calls_from_windows(current_windows()))
+                    if time.monotonic() - last_tick >= TICK:
+                        last_tick = time.monotonic()
+                        self.tick()
+            except Exception as exc:
+                print(f"socket closed: {exc}", flush=True)
+                time.sleep(2)
+
+
+def self_test() -> None:
+    assert not calls_from_windows([("1", "zoom", "Zoom Workplace")])
+    assert calls_from_windows([("1", "zoom", "Weekly")])[0].key == "zoom"
+    assert calls_from_windows([("1", "slack", "Huddle with team")])[0].key.startswith("huddle:")
+    assert meet_key("Meet - abc-defg-hij - Brave") == "meet:abc-defg-hij"
+    assert meet_key("Design review | Google Meet") == "meet:design review | google meet"
+    assert meet_key("Meet - Brave") is None
+    assert meet_key("Meet - You left the meeting - Brave") is None
+    assert zoom_role("menu window") == "companion"
+    assert zoom_role("Zoom Meeting") == "meeting"
+    assert not mic_in_use([])
+    assert not mic_in_use([("parec", "parec"), ("/home/u/.local/bin/omarchy-meeting-recorder", "")])
+    # Pulse names parec's binary pacat. That used to look like a foreign mic and block shutoff.
+    assert is_recorder("pacat", "parec")
+    assert not mic_in_use([("pacat", "parec")])
+    assert not is_recorder("pacat", "pulse")
+    assert mic_in_use([("parec", "parec"), ("zoom", "ZOOM")])
+    assert mic_in_use([("unknown", "")])
+    assert not friday_voice({"application.name": "pw-record"})
+    assert mic_in_use([("unknown", "pw-record")])
+    watcher = Watcher()
+    watcher.ours = Ours(Call("zoom", "Zoom: test"), "a" * 32)
+    assert not watcher.quiet_too_long({"mic": 0.9, "computer": 0.0})
+    assert watcher.ours.quiet_since is None
+    assert not watcher.quiet_too_long({"mic": 0.05, "computer": 0.0})
+    assert watcher.ours.quiet_since is not None
+    watcher.ours.quiet_since -= SILENCE_STOP
+    assert watcher.quiet_too_long({"mic": 0.05, "computer": 0.0})
+    assert not watcher.quiet_too_long({})
+
+
+def main(argv: list[str]) -> int:
+    os.umask(0o077)
+    if "--self-test" in argv:
+        self_test()
+        print("ok")
+        return 0
+    if "--scan" in argv:
+        for call in calls_from_windows(current_windows()):
+            print(f"{call.key}\t{call.name}")
+        print(f"recorder: {watch_status()['state']}")
+        capturing = [f"{binary} ({app})" if app else binary for binary, app in source_outputs()]
+        print(f"capturing audio (excluding Friday voice): {', '.join(capturing) or 'nothing'}")
+        return 0
+    Watcher().follow()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

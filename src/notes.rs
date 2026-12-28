@@ -30,7 +30,7 @@ pub fn fresh_notes() -> PathBuf {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(&path, "");
+    let _ = crate::storage::write(&path, "");
     path
 }
 
