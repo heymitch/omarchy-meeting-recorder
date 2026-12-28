@@ -24,9 +24,11 @@ Only Python's standard library is needed, plus ffmpeg for AMI.
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from itertools import permutations
@@ -198,12 +200,37 @@ def run(binary, args):
     return out.stdout, time.time() - started
 
 
-def fetch(url, target):
-    if not target.exists():
-        print(f"  downloading {url.rsplit('/', 1)[-1]}", file=sys.stderr)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(url, target.with_suffix(".part"))
-        target.with_suffix(".part").rename(target)
+RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+def fetch(url, target, attempts=5, backoff=2.0, timeout=60):
+    if target.exists():
+        return target
+    name = url.rsplit("/", 1)[-1]
+    print(f"  downloading {name}", file=sys.stderr)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_suffix(".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "omarchy-meeting-recorder-bench"})
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            part.rename(target)
+            return target
+        except urllib.error.HTTPError as err:
+            part.unlink(missing_ok=True)
+            if err.code not in RETRYABLE_HTTP_STATUSES or attempt == attempts:
+                raise
+            delay = backoff * (2 ** (attempt - 1))
+            print(f"  retrying {name} after HTTP {err.code} in {delay:.1f}s ({attempt}/{attempts})", file=sys.stderr)
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            part.unlink(missing_ok=True)
+            if attempt == attempts:
+                raise
+            delay = backoff * (2 ** (attempt - 1))
+            print(f"  retrying {name} after {type(err).__name__} in {delay:.1f}s ({attempt}/{attempts})", file=sys.stderr)
+            time.sleep(delay)
     return target
 
 

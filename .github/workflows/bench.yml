@@ -50,7 +50,7 @@ jobs:
             /cache/data/omarchy-meeting-recorder/models
             bench/.cache
           # Change the key when the bench model or the speaker model changes.
-          key: models-small.en-nemotron-353b6f8-ami-ES2004a
+          key: models-small.en-nemotron-353b6f8-ami-ES2004a-v2
 
       - name: Build
         run: cargo build --release
@@ -85,13 +85,13 @@ jobs:
           key: cargo-${{ hashFiles('Cargo.lock', '.cargo/**') }}-${{ github.sha }}
 
       - name: Save the models and the AMI meeting
-        if: ${{ always() && steps.models.outputs.cache-hit != 'true' }}
+        if: ${{ always() && steps.models.outputs.cache-hit != 'true' && hashFiles('bench/.cache/ES2004a/computer.wav') != '' }}
         uses: actions/cache/save@v4
         with:
           path: |
             /cache/data/omarchy-meeting-recorder/models
             bench/.cache
-          key: models-small.en-nemotron-353b6f8-ami-ES2004a
+          key: models-small.en-nemotron-353b6f8-ami-ES2004a-v2
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
